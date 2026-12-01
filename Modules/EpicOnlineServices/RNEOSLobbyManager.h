@@ -11,6 +11,8 @@
 
 #include "RNEOS.h"
 
+enum class EOS_EResult : int32_t;
+
 struct EOS_LobbyHandle;
 typedef struct EOS_LobbyHandle *EOS_HLobby;
 
@@ -30,6 +32,7 @@ struct EOS_RTCAudioHandle;
 typedef struct EOS_RTCAudioHandle *EOS_HRTCAudio;
 
 typedef struct _tagEOS_Lobby_CreateLobbyCallbackInfo EOS_Lobby_CreateLobbyCallbackInfo;
+typedef struct _tagEOS_Lobby_DestroyLobbyCallbackInfo EOS_Lobby_DestroyLobbyCallbackInfo;
 typedef struct _tagEOS_LobbySearch_FindCallbackInfo EOS_LobbySearch_FindCallbackInfo;
 typedef struct _tagEOS_Lobby_UpdateLobbyCallbackInfo EOS_Lobby_UpdateLobbyCallbackInfo;
 typedef struct _tagEOS_Lobby_JoinLobbyCallbackInfo EOS_Lobby_JoinLobbyCallbackInfo;
@@ -125,6 +128,8 @@ namespace RN
 		String *_lobbyLevel;
 		String *_lobbyVersion;
 		bool _lobbyHasPassword;
+		EOS_ProductUserId _creatorUserID = nullptr;
+		EOSResult _lobbyCreationError = EOSResult::Other;
 		
 		std::function<void(EOSResult, EOSConnectedLobbyInfo *)> _didJoinLobbyCallback;
 		
@@ -223,7 +228,12 @@ namespace RN
 		void AddLobbyAudioNotification(EOSConnectedLobbyInfo *connectedLobbyInfo, EOS_ProductUserId userID, const char *roomName, bool beforeRender);
 		void RemoveLobbyAudioNotifications(EOSConnectedLobbyInfo *connectedLobbyInfo, bool removeBeforeRender = true, bool removeBeforeSend = true);
 
+		void FailLobbyCreation(EOSConnectedLobbyInfo *connectedLobbyInfo, EOSResult result);
+		void AbortLobbyPublication(EOSConnectedLobbyInfo *connectedLobbyInfo, EOS_EResult result);
+
 		static void LobbyOnCreateCallback(const EOS_Lobby_CreateLobbyCallbackInfo *Data);
+		static void LobbyOnPublishCallback(const EOS_Lobby_UpdateLobbyCallbackInfo *Data);
+		static void LobbyOnAbortPublicationCallback(const EOS_Lobby_DestroyLobbyCallbackInfo *Data);
 		static void LobbyOnJoinCallback(const EOS_Lobby_JoinLobbyCallbackInfo *Data);
 		static void LobbyOnLeaveCallback(const EOS_Lobby_LeaveLobbyCallbackInfo *Data);
 		static void LobbyOnMemberStatusReceived(const EOS_Lobby_LobbyMemberStatusReceivedCallbackInfo *Data);

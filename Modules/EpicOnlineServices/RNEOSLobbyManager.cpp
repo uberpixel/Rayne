@@ -567,6 +567,7 @@ namespace RN
 		EOS_Lobby_CreateLobbyOptions options = {};
 		options.ApiVersion = EOS_LOBBY_CREATELOBBY_API_LATEST;
 		options.LocalUserId = EOSWorld::GetInstance()->GetUserID();
+		connectedLobbyInfo->_creatorUserID = options.LocalUserId;
 		options.MaxLobbyMembers = maxUsers;
 		//Don't include lobbies with max 1 users in any search results, nobody can join them anyway
 		options.PermissionLevel = maxUsers == 1 ? EOS_ELobbyPermissionLevel::EOS_LPL_INVITEONLY : EOS_ELobbyPermissionLevel::EOS_LPL_PUBLICADVERTISED;
@@ -807,8 +808,17 @@ namespace RN
 		_lobbySearches.clear();
 	}
 
+	inline EOSResult GetLobbyCreationFailure(EOS_EResult result)
+	{
+		if(result == EOS_EResult::EOS_NoConnection || result == EOS_EResult::EOS_TimedOut) return EOSResult::NoConnection;
+		if(result == EOS_EResult::EOS_InvalidAuth) return EOSResult::NotLoggedIn;
+		return EOSResult::Other;
+	}
+
 	void EOSLobbyManager::LobbyOnCreateCallback(const EOS_Lobby_CreateLobbyCallbackInfo *Data)
 	{
+		if(!EOS_EResult_IsOperationComplete(Data->ResultCode)) return;
+
 		EOSConnectedLobbyInfo *connectedLobbyInfo = static_cast<EOSConnectedLobbyInfo *>(Data->ClientData);
 		EOSWorld *world = EOSWorld::GetInstance();
 		if(!world) return;
@@ -821,59 +831,19 @@ namespace RN
 		{
 			RNDebug("Lobby successfully created with ID: " << Data->LobbyId);
 
-			connectedLobbyInfo->_status = EOSConnectedLobbyInfo::Status::Connected;
 			connectedLobbyInfo->_lobbyID = new String(Data->LobbyId);
 			connectedLobbyInfo->_isHost = true;
-
-			EOS_Lobby_CopyLobbyDetailsHandleOptions copyOptions;
-			copyOptions.ApiVersion = EOS_LOBBY_COPYLOBBYDETAILSHANDLE_API_LATEST;
-			copyOptions.LocalUserId = world->GetUserID();
-			copyOptions.LobbyId = Data->LobbyId;
-			EOS_EResult copyDetailsResult = EOS_Lobby_CopyLobbyDetailsHandle(lobbyManager->_lobbyInterfaceHandle, &copyOptions, &connectedLobbyInfo->_lobbyDetails);
-
-			if(lobbyManager->_isVoiceEnabled && (lobbyManager->_audioReceivedCallback || lobbyManager->_audioBeforeSendCallback))
-			{
-				EOS_Lobby_GetRTCRoomNameOptions roomNameOptions = {};
-				roomNameOptions.ApiVersion = EOS_LOBBY_GETRTCROOMNAME_API_LATEST;
-				roomNameOptions.LobbyId = Data->LobbyId;
-				roomNameOptions.LocalUserId = world->GetUserID();
-				char roomNameBuffer[512];
-				RN::uint32 roomNameLength = 512;
-				EOS_EResult roomNameResult = EOS_Lobby_GetRTCRoomName(lobbyManager->_lobbyInterfaceHandle, &roomNameOptions, roomNameBuffer, &roomNameLength);
-				if(roomNameResult == EOS_EResult::EOS_Success)
-				{
-					lobbyManager->AddLobbyAudioNotification(connectedLobbyInfo, world->GetUserID(), roomNameBuffer, true);
-					lobbyManager->AddLobbyAudioNotification(connectedLobbyInfo, world->GetUserID(), roomNameBuffer, false);
-					RNInfo("EOS voice audio notifications after create lobbyID=" << Data->LobbyId << " renderId=" << connectedLobbyInfo->_audioBeforeRenderNotificationID << " sendId=" << connectedLobbyInfo->_audioBeforeSendNotificationID);
-				}
-				else
-				{
-					RNInfo("EOS voice get RTC room name after create failed result=" << EOS_EResult_ToString(roomNameResult) << " lobbyID=" << Data->LobbyId);
-				}
-			}
-			else
-			{
-				RNInfo("EOS voice skipped audio callback notification registration after create voiceEnabled=" << lobbyManager->_isVoiceEnabled << " hasAudioReceivedCallback=" << static_cast<bool>(lobbyManager->_audioReceivedCallback) << " hasAudioBeforeSendCallback=" << static_cast<bool>(lobbyManager->_audioBeforeSendCallback));
-			}
-
-			if(lobbyManager->_isVoiceEnabled && !lobbyManager->_useManualAudioInput)
-			{
-				EOS_RTCAudio_SetInputDeviceSettingsOptions audioInputSettings = {};
-				audioInputSettings.ApiVersion = EOS_RTCAUDIO_SETINPUTDEVICESETTINGS_API_LATEST;
-				audioInputSettings.LocalUserId = world->GetUserID();
-				audioInputSettings.bPlatformAEC = EOS_TRUE;
-				EOS_RTCAudio_SetInputDeviceSettings(lobbyManager->_rtcAudioInterfaceHandle, &audioInputSettings, nullptr, LobbyAudioOnSetInputDeviceSettingsCallback);
-			}
 
 			EOS_Lobby_UpdateLobbyModificationOptions modificationOptions = {0};
 			modificationOptions.ApiVersion = EOS_LOBBY_UPDATELOBBYMODIFICATION_API_LATEST;
 			modificationOptions.LobbyId = Data->LobbyId;
-			modificationOptions.LocalUserId = world->GetUserID();
+			modificationOptions.LocalUserId = connectedLobbyInfo->_creatorUserID;
 
 			EOS_HLobbyModification modificationHandle;
-			if(EOS_Lobby_UpdateLobbyModification(lobbyManager->_lobbyInterfaceHandle, &modificationOptions, &modificationHandle) != EOS_EResult::EOS_Success)
+			EOS_EResult result = EOS_Lobby_UpdateLobbyModification(lobbyManager->_lobbyInterfaceHandle, &modificationOptions, &modificationHandle);
+			if(result != EOS_EResult::EOS_Success)
 			{
-				RNDebug("Failed creating EOS Lobby modification handle");
+				lobbyManager->AbortLobbyPublication(connectedLobbyInfo, result);
 				return;
 			}
 
@@ -886,17 +856,25 @@ namespace RN
 			EOS_LobbyModification_AddAttributeOptions attributeOptions = {0};
 			attributeOptions.ApiVersion = EOS_LOBBYMODIFICATION_ADDATTRIBUTE_API_LATEST;
 			attributeOptions.Visibility = EOS_ELobbyAttributeVisibility::EOS_LAT_PUBLIC;
-			attributeOptions.Attribute = &searchableAttributeData;
+			auto addAttribute = [&](const EOS_Lobby_AttributeData &attribute) {
+				if(result != EOS_EResult::EOS_Success) return;
 
-			EOS_LobbyModification_AddAttribute(modificationHandle, &attributeOptions);
+				attributeOptions.Attribute = &attribute;
+				result = EOS_LobbyModification_AddAttribute(modificationHandle, &attributeOptions);
+				if(result != EOS_EResult::EOS_Success)
+				{
+					RNInfo("Failed adding initial EOS lobby attribute " << attribute.Key << ": " << EOS_EResult_ToString(result));
+				}
+			};
+
+			addAttribute(searchableAttributeData);
 
 			EOS_Lobby_AttributeData timestampAttributeData = {0};
 			timestampAttributeData.ApiVersion = EOS_LOBBY_ATTRIBUTEDATA_API_LATEST;
 			timestampAttributeData.ValueType = EOS_EAttributeType::EOS_AT_INT64;
 			timestampAttributeData.Key = "timestamp";
 			timestampAttributeData.Value.AsInt64 = connectedLobbyInfo->_createTimestamp;
-			attributeOptions.Attribute = &timestampAttributeData;
-			EOS_LobbyModification_AddAttribute(modificationHandle, &attributeOptions);
+			addAttribute(timestampAttributeData);
 
 			if(connectedLobbyInfo->_lobbyName)
 			{
@@ -905,8 +883,7 @@ namespace RN
 				attributeData.ValueType = EOS_EAttributeType::EOS_AT_STRING;
 				attributeData.Key = "lobbyName";
 				attributeData.Value.AsUtf8 = connectedLobbyInfo->_lobbyName->GetUTF8String();
-				attributeOptions.Attribute = &attributeData;
-				EOS_LobbyModification_AddAttribute(modificationHandle, &attributeOptions);
+				addAttribute(attributeData);
 
 				//Can be used to filter with to then search by name locally in the returned results
 				String *lobbyNameStub = connectedLobbyInfo->_lobbyName->GetSubstring(Range(0, std::min(static_cast<size_t>(3), connectedLobbyInfo->_lobbyName->GetLength())));
@@ -917,8 +894,7 @@ namespace RN
 				stubAttributeData.ValueType = EOS_EAttributeType::EOS_AT_STRING;
 				stubAttributeData.Key = "lobbyNameSearchStub";
 				stubAttributeData.Value.AsUtf8 = lobbyNameStub->GetUTF8String();
-				attributeOptions.Attribute = &stubAttributeData;
-				EOS_LobbyModification_AddAttribute(modificationHandle, &attributeOptions);
+				addAttribute(stubAttributeData);
 
 				SafeRelease(connectedLobbyInfo->_lobbyName);
 			}
@@ -930,8 +906,7 @@ namespace RN
 				attributeData.ValueType = EOS_EAttributeType::EOS_AT_STRING;
 				attributeData.Key = "lobbyLevel";
 				attributeData.Value.AsUtf8 = connectedLobbyInfo->_lobbyLevel->GetUTF8String();
-				attributeOptions.Attribute = &attributeData;
-				EOS_LobbyModification_AddAttribute(modificationHandle, &attributeOptions);
+				addAttribute(attributeData);
 				SafeRelease(connectedLobbyInfo->_lobbyLevel);
 			}
 
@@ -942,48 +917,131 @@ namespace RN
 				attributeData.ValueType = EOS_EAttributeType::EOS_AT_STRING;
 				attributeData.Key = "lobbyVersion";
 				attributeData.Value.AsUtf8 = connectedLobbyInfo->_lobbyVersion->GetUTF8String();
-				attributeOptions.Attribute = &attributeData;
-				EOS_LobbyModification_AddAttribute(modificationHandle, &attributeOptions);
+				addAttribute(attributeData);
 				SafeRelease(connectedLobbyInfo->_lobbyVersion);
 			}
 
-			EOS_Lobby_UpdateLobbyOptions updateLobbyOptions = {0};
-			updateLobbyOptions.ApiVersion = EOS_LOBBY_UPDATELOBBY_API_LATEST;
-			updateLobbyOptions.LobbyModificationHandle = modificationHandle;
-
-			EOS_Lobby_UpdateLobby(lobbyManager->_lobbyInterfaceHandle, &updateLobbyOptions, lobbyManager, LobbyOnUpdateCallback);
-
-			if(connectedLobbyInfo->_didJoinLobbyCallback)
+			if(result == EOS_EResult::EOS_Success)
 			{
-				connectedLobbyInfo->_didJoinLobbyCallback(EOSResult::Success, connectedLobbyInfo);
+				EOS_Lobby_UpdateLobbyOptions updateLobbyOptions = {0};
+				updateLobbyOptions.ApiVersion = EOS_LOBBY_UPDATELOBBY_API_LATEST;
+				updateLobbyOptions.LobbyModificationHandle = modificationHandle;
+				EOS_Lobby_UpdateLobby(lobbyManager->_lobbyInterfaceHandle, &updateLobbyOptions, connectedLobbyInfo, LobbyOnPublishCallback);
 			}
+			EOS_LobbyModification_Release(modificationHandle);
+
+			if(result != EOS_EResult::EOS_Success) lobbyManager->AbortLobbyPublication(connectedLobbyInfo, result);
 		}
 		else
 		{
 			RNInfo("Failed creating lobby: " << EOS_EResult_ToString(Data->ResultCode) << " voiceEnabled=" << lobbyManager->_isVoiceEnabled << " hasAudioReceivedCallback=" << static_cast<bool>(lobbyManager->_audioReceivedCallback) << " hasAudioBeforeSendCallback=" << static_cast<bool>(lobbyManager->_audioBeforeSendCallback));
-			if(connectedLobbyInfo->_didJoinLobbyCallback)
-			{
-				if(Data->ResultCode == EOS_EResult::EOS_NoConnection || Data->ResultCode == EOS_EResult::EOS_OperationWillRetry || Data->ResultCode == EOS_EResult::EOS_TimedOut)
-				{
-					connectedLobbyInfo->_didJoinLobbyCallback(EOSResult::NoConnection, connectedLobbyInfo);
-				}
-				else if(Data->ResultCode == EOS_EResult::EOS_InvalidAuth)
-				{
-					connectedLobbyInfo->_didJoinLobbyCallback(EOSResult::NotLoggedIn, connectedLobbyInfo);
-				}
-				else
-				{
-					connectedLobbyInfo->_didJoinLobbyCallback(EOSResult::Other, connectedLobbyInfo);
-				}
-			}
-			
-			auto position = std::find(lobbyManager->_connectedLobbies.begin(), lobbyManager->_connectedLobbies.end(), connectedLobbyInfo);
-			if(position != lobbyManager->_connectedLobbies.end())
-			{
-				lobbyManager->_connectedLobbies.erase(position);
-			}
-			SafeRelease(connectedLobbyInfo);
+			lobbyManager->FailLobbyCreation(connectedLobbyInfo, GetLobbyCreationFailure(Data->ResultCode));
 		}
+	}
+
+	void EOSLobbyManager::LobbyOnPublishCallback(const EOS_Lobby_UpdateLobbyCallbackInfo *Data)
+	{
+		if(!EOS_EResult_IsOperationComplete(Data->ResultCode)) return;
+
+		EOSWorld *world = EOSWorld::GetInstance();
+		if(!world) return;
+		EOSLobbyManager *lobbyManager = world->GetLobbyManager();
+		if(!lobbyManager) return;
+
+		EOSConnectedLobbyInfo *connectedLobbyInfo = static_cast<EOSConnectedLobbyInfo *>(Data->ClientData);
+		if(Data->ResultCode != EOS_EResult::EOS_Success)
+		{
+			lobbyManager->AbortLobbyPublication(connectedLobbyInfo, Data->ResultCode);
+			return;
+		}
+
+		connectedLobbyInfo->_status = EOSConnectedLobbyInfo::Status::Connected;
+		const char *lobbyID = connectedLobbyInfo->_lobbyID->GetUTF8String();
+		RNInfo("Published initial EOS lobby attributes for " << lobbyID);
+
+		EOS_Lobby_CopyLobbyDetailsHandleOptions copyOptions;
+		copyOptions.ApiVersion = EOS_LOBBY_COPYLOBBYDETAILSHANDLE_API_LATEST;
+		copyOptions.LocalUserId = connectedLobbyInfo->_creatorUserID;
+		copyOptions.LobbyId = lobbyID;
+		EOS_Lobby_CopyLobbyDetailsHandle(lobbyManager->_lobbyInterfaceHandle, &copyOptions, &connectedLobbyInfo->_lobbyDetails);
+
+		if(lobbyManager->_isVoiceEnabled && (lobbyManager->_audioReceivedCallback || lobbyManager->_audioBeforeSendCallback))
+		{
+			EOS_Lobby_GetRTCRoomNameOptions roomNameOptions = {};
+			roomNameOptions.ApiVersion = EOS_LOBBY_GETRTCROOMNAME_API_LATEST;
+			roomNameOptions.LobbyId = lobbyID;
+			roomNameOptions.LocalUserId = connectedLobbyInfo->_creatorUserID;
+			char roomNameBuffer[512];
+			RN::uint32 roomNameLength = 512;
+			EOS_EResult roomNameResult = EOS_Lobby_GetRTCRoomName(lobbyManager->_lobbyInterfaceHandle, &roomNameOptions, roomNameBuffer, &roomNameLength);
+			if(roomNameResult == EOS_EResult::EOS_Success)
+			{
+				lobbyManager->AddLobbyAudioNotification(connectedLobbyInfo, connectedLobbyInfo->_creatorUserID, roomNameBuffer, true);
+				lobbyManager->AddLobbyAudioNotification(connectedLobbyInfo, connectedLobbyInfo->_creatorUserID, roomNameBuffer, false);
+				RNInfo("EOS voice audio notifications after create lobbyID=" << lobbyID << " renderId=" << connectedLobbyInfo->_audioBeforeRenderNotificationID << " sendId=" << connectedLobbyInfo->_audioBeforeSendNotificationID);
+			}
+			else
+			{
+				RNInfo("EOS voice get RTC room name after create failed result=" << EOS_EResult_ToString(roomNameResult) << " lobbyID=" << lobbyID);
+			}
+		}
+		else
+		{
+			RNInfo("EOS voice skipped audio callback notification registration after create voiceEnabled=" << lobbyManager->_isVoiceEnabled << " hasAudioReceivedCallback=" << static_cast<bool>(lobbyManager->_audioReceivedCallback) << " hasAudioBeforeSendCallback=" << static_cast<bool>(lobbyManager->_audioBeforeSendCallback));
+		}
+
+		if(lobbyManager->_isVoiceEnabled && !lobbyManager->_useManualAudioInput)
+		{
+			EOS_RTCAudio_SetInputDeviceSettingsOptions audioInputSettings = {};
+			audioInputSettings.ApiVersion = EOS_RTCAUDIO_SETINPUTDEVICESETTINGS_API_LATEST;
+			audioInputSettings.LocalUserId = connectedLobbyInfo->_creatorUserID;
+			audioInputSettings.bPlatformAEC = EOS_TRUE;
+			EOS_RTCAudio_SetInputDeviceSettings(lobbyManager->_rtcAudioInterfaceHandle, &audioInputSettings, nullptr, LobbyAudioOnSetInputDeviceSettingsCallback);
+		}
+
+		auto callback = std::exchange(connectedLobbyInfo->_didJoinLobbyCallback, nullptr);
+		if(callback) callback(EOSResult::Success, connectedLobbyInfo);
+	}
+
+	void EOSLobbyManager::AbortLobbyPublication(EOSConnectedLobbyInfo *connectedLobbyInfo, EOS_EResult result)
+	{
+		RNInfo("Failed publishing initial EOS lobby attributes: " << EOS_EResult_ToString(result));
+
+		connectedLobbyInfo->_lobbyCreationError = GetLobbyCreationFailure(result);
+
+		// Destroy the incomplete lobby before reporting failure to callers that may search for it by ID.
+		EOS_Lobby_DestroyLobbyOptions options = {};
+		options.ApiVersion = EOS_LOBBY_DESTROYLOBBY_API_LATEST;
+		options.LocalUserId = connectedLobbyInfo->_creatorUserID;
+		options.LobbyId = connectedLobbyInfo->_lobbyID->GetUTF8String();
+		EOS_Lobby_DestroyLobby(_lobbyInterfaceHandle, &options, connectedLobbyInfo, LobbyOnAbortPublicationCallback);
+	}
+
+	void EOSLobbyManager::LobbyOnAbortPublicationCallback(const EOS_Lobby_DestroyLobbyCallbackInfo *Data)
+	{
+		if(!EOS_EResult_IsOperationComplete(Data->ResultCode)) return;
+
+		EOSWorld *world = EOSWorld::GetInstance();
+		if(!world) return;
+		EOSLobbyManager *lobbyManager = world->GetLobbyManager();
+		if(!lobbyManager) return;
+
+		RNInfo("EOS lobby publication rollback result " << EOS_EResult_ToString(Data->ResultCode));
+
+		EOSConnectedLobbyInfo *connectedLobbyInfo = static_cast<EOSConnectedLobbyInfo *>(Data->ClientData);
+		connectedLobbyInfo->_status = EOSConnectedLobbyInfo::Status::Disconnected;
+		SafeRelease(connectedLobbyInfo->_lobbyID);
+		lobbyManager->FailLobbyCreation(connectedLobbyInfo, connectedLobbyInfo->_lobbyCreationError);
+	}
+
+	void EOSLobbyManager::FailLobbyCreation(EOSConnectedLobbyInfo *connectedLobbyInfo, EOSResult result)
+	{
+		auto callback = std::exchange(connectedLobbyInfo->_didJoinLobbyCallback, nullptr);
+		if(callback) callback(result, connectedLobbyInfo);
+
+		auto position = std::find(_connectedLobbies.begin(), _connectedLobbies.end(), connectedLobbyInfo);
+		if(position != _connectedLobbies.end()) _connectedLobbies.erase(position);
+		SafeRelease(connectedLobbyInfo);
 	}
 
 	void EOSLobbyManager::LobbyOnSearchCallback(const EOS_LobbySearch_FindCallbackInfo *Data)
